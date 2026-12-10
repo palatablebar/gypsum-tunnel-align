@@ -2,8 +2,11 @@
 
 from gypsum_tunnel_align.tunnel_tier_reduce.api import (
     MICRO_SCALE,
+    PRESSURE_ANCHOR_KPA,
+    PRESSURE_ANCHOR_Q,
     TunnelTierReducer,
     accumulator_from_checkpoint,
+    accumulator_from_delta,
     accumulator_to_delta,
     merge_tier_maps,
     reduce_records_to_tiers,
@@ -18,12 +21,15 @@ from gypsum_tunnel_align.tunnel_tier_reduce.types import (
 
 __all__ = [
     "MICRO_SCALE",
+    "PRESSURE_ANCHOR_KPA",
+    "PRESSURE_ANCHOR_Q",
     "TierAccumulator",
     "TierMismatchError",
     "TierReductionSnapshot",
     "TierSummary",
     "TunnelTierReducer",
     "accumulator_from_checkpoint",
+    "accumulator_from_delta",
     "accumulator_to_delta",
     "merge_tier_maps",
     "reduce_records_to_tiers",

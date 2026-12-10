@@ -9,9 +9,27 @@ from typing import Any
 class OptimisticLockError(RuntimeError):
     """Raised when an expected lock version or epoch conflicts with persisted state."""
 
+    conflict_code: str = "optimistic_lock_conflict"
+
 
 class RuleVersionNotFoundError(KeyError):
     """Raised when a requested dryer rule version does not exist in the store."""
+
+
+class RuleVersionInactiveError(OptimisticLockError):
+    """Raised when a write names a registered rule version that is not currently active."""
+
+    conflict_code = "rule_version_inactive"
+
+
+class AbnormalRetransmissionError(OptimisticLockError):
+    """Raised when the same (batch_key, rule_version) is re-sent with different payload/deltas."""
+
+    conflict_code = "abnormal_retransmission"
+
+
+class EvidenceNotFoundError(KeyError):
+    """Raised when a requested reconciliation evidence receipt does not exist."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,12 +64,17 @@ class TierDeltaPayload:
     sum_temp_dev_q: int
     sum_temp_sq_q: int
     sum_valve_grad_q: int
+    # Steam pressure dimension (10**9 micro-units, anchored at the 420.0 kPa default).
+    anchor_pressure_q: int = 420_000_000_000
+    sum_pressure_dev_q: int = 0
+    sum_pressure_sq_q: int = 0
 
     def to_serializable(self) -> dict[str, Any]:
         raw = asdict(self)
         for key in (
             "anchor_wetness_q", "anchor_temp_q", "sum_wet_dev_q",
             "sum_wet_sq_q", "sum_temp_dev_q", "sum_temp_sq_q", "sum_valve_grad_q",
+            "anchor_pressure_q", "sum_pressure_dev_q", "sum_pressure_sq_q",
         ):
             raw[key] = str(raw[key])
         return raw
@@ -69,6 +92,9 @@ class TierDeltaPayload:
             sum_temp_dev_q=int(raw["sum_temp_dev_q"]),
             sum_temp_sq_q=int(raw["sum_temp_sq_q"]),
             sum_valve_grad_q=int(raw["sum_valve_grad_q"]),
+            anchor_pressure_q=int(raw.get("anchor_pressure_q", 420_000_000_000)),
+            sum_pressure_dev_q=int(raw.get("sum_pressure_dev_q", 0)),
+            sum_pressure_sq_q=int(raw.get("sum_pressure_sq_q", 0)),
         )
 
 
@@ -90,6 +116,9 @@ class TierCheckpointRow:
     lock_version: int
     digest: str
     updated_at: str
+    anchor_pressure_q: int = 420_000_000_000
+    sum_pressure_dev_q: int = 0
+    sum_pressure_sq_q: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -101,6 +130,38 @@ class TierCheckpointRow:
             "digest": self.digest,
             "updated_at": self.updated_at,
         }
+
+
+@dataclass(frozen=True, slots=True)
+class LedgerEntry:
+    """One committed (or retracted) batch row together with its exact tier deltas."""
+
+    batch_key: str
+    rule_version: str
+    record_count: int
+    retracted: bool
+    payload_digest: str
+    committed_at: str
+    deltas: tuple[TierDeltaPayload, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class ReconcileEvidenceRecord:
+    """Persisted adjudication receipt (the auditable credential left by a reconciliation)."""
+
+    receipt_id: str
+    rule_version: str
+    verdict: str
+    mode: str
+    evidence_hash: str
+    ledger_digest: str
+    checkpoint_digest: str
+    replay_digest: str
+    created_at: str
+    receipt: dict[str, Any]
+
+    def to_dict(self) -> dict[str, Any]:
+        return dict(self.receipt)
 
 
 @dataclass(frozen=True, slots=True)

@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from gypsum_tunnel_align.deck_board_ingest.api import sample_from_dict
 from gypsum_tunnel_align.deck_board_ingest.types import IngestValidationError
 from gypsum_tunnel_align.dryer_ckpt_store.types import (
+    EvidenceNotFoundError,
     OptimisticLockError,
     RuleVersionNotFoundError,
 )
@@ -32,7 +33,12 @@ API_ROUTES: tuple[dict[str, str], ...] = (
     {
         "method": "GET",
         "path": "/api/v1/dryer/reconcile",
-        "summary": "Reconcile commit ledger counts against tier checkpoints and five-mode parity",
+        "summary": "Layer-wise ledger/checkpoint reconciliation with adaptive verdict and evidence receipt",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/dryer/evidence",
+        "summary": "List or fetch persisted reconciliation adjudication credentials",
     },
     {
         "method": "POST",
@@ -75,21 +81,53 @@ class DryerHTTPDispatcher:
                 return (HTTPStatus.OK, self._orchestrator.get_state(rule_version=rule_version))
             if upper_method == "GET" and path == "/api/v1/dryer/reconcile":
                 rule_version = query.get("rule_version", [None])[0]
-                return (HTTPStatus.OK, self._orchestrator.reconcile(rule_version=rule_version))
+                mode = query.get("mode", ["adaptive"])[0] or "adaptive"
+                budget_raw = query.get("deep_budget", [None])[0]
+                deep_budget = None if budget_raw is None or str(budget_raw).strip() == "" else int(budget_raw)
+                return (
+                    HTTPStatus.OK,
+                    self._orchestrator.reconcile(
+                        rule_version=rule_version, mode=str(mode), deep_budget=deep_budget
+                    ),
+                )
+            if upper_method == "GET" and path == "/api/v1/dryer/evidence":
+                return self._handle_get_evidence(query)
             if upper_method == "POST" and path == "/api/v1/dryer/decks":
-                return self._handle_post_decks(body)
+                return self._handle_post_decks(body, query)
             if upper_method == "POST" and path == "/api/v1/dryer/rollback":
                 return self._handle_post_rollback(body)
             return (
                 HTTPStatus.NOT_FOUND,
                 {"error": "not_found", "method": upper_method, "path": path},
             )
-        except (IngestValidationError, ValueError, KeyError) as exc:
-            return (HTTPStatus.BAD_REQUEST, {"error": "bad_request", "detail": str(exc)})
-        except OptimisticLockError as exc:
-            return (HTTPStatus.CONFLICT, {"error": "optimistic_lock_conflict", "detail": str(exc)})
         except RuleVersionNotFoundError as exc:
             return (HTTPStatus.NOT_FOUND, {"error": "rule_not_found", "detail": str(exc)})
+        except EvidenceNotFoundError as exc:
+            return (HTTPStatus.NOT_FOUND, {"error": "evidence_not_found", "detail": str(exc)})
+        except OptimisticLockError as exc:
+            return (
+                HTTPStatus.CONFLICT,
+                {
+                    "error": "optimistic_lock_conflict",
+                    "code": getattr(exc, "conflict_code", "optimistic_lock_conflict"),
+                    "detail": str(exc),
+                },
+            )
+        except (IngestValidationError, ValueError, KeyError) as exc:
+            return (HTTPStatus.BAD_REQUEST, {"error": "bad_request", "detail": str(exc)})
+
+    def _handle_get_evidence(self, query: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        receipt_id = query.get("receipt_id", [None])[0]
+        if receipt_id:
+            receipt = self._orchestrator.get_reconcile_evidence(str(receipt_id))
+            return (HTTPStatus.OK, {"evidence": receipt})
+        rule_version = query.get("rule_version", [None])[0]
+        limit_raw = query.get("limit", ["50"])[0]
+        limit = max(1, min(500, int(limit_raw)))
+        receipts = self._orchestrator.list_reconcile_evidence(
+            rule_version=None if rule_version is None else str(rule_version), limit=limit
+        )
+        return (HTTPStatus.OK, {"count": len(receipts), "evidence": receipts})
 
     def _parse_json_body(self, body: bytes | None) -> dict[str, Any]:
         if not body:
@@ -102,7 +140,9 @@ class DryerHTTPDispatcher:
             raise ValueError("Request JSON payload must be an object")
         return data
 
-    def _handle_post_decks(self, body: bytes | None) -> tuple[int, dict[str, Any]]:
+    def _handle_post_decks(
+        self, body: bytes | None, query: dict[str, list[str]] | None = None
+    ) -> tuple[int, dict[str, Any]]:
         payload = self._parse_json_body(body)
         batch_key = str(payload.get("batch_key", "")).strip()
         if not batch_key:
@@ -111,6 +151,8 @@ class DryerHTTPDispatcher:
         action = str(payload.get("action", "commit")).strip().lower()
         if action == "retract":
             rule_version = payload.get("rule_version")
+            if rule_version is None and query:
+                rule_version = query.get("rule_version", [None])[0]
             res = self._orchestrator.retract_deck_batch(
                 batch_key=batch_key,
                 rule_version=None if rule_version is None else str(rule_version),
@@ -126,12 +168,17 @@ class DryerHTTPDispatcher:
         epoch_raw = payload.get("expected_lock_epoch")
         expected_epoch = None if epoch_raw is None else int(epoch_raw)
         apply_step = bool(payload.get("apply_valve_step", True))
+        rule_version_raw = payload.get("rule_version")
+        if rule_version_raw is None and query:
+            rule_version_raw = query.get("rule_version", [None])[0]
+        rule_version = None if rule_version_raw is None else str(rule_version_raw).strip() or None
         res = self._orchestrator.submit_deck_batch(
             batch_key=batch_key,
             samples=samples,
             watermark_ts=watermark_ts,
             expected_lock_epoch=expected_epoch,
             apply_valve_step=apply_step,
+            rule_version=rule_version,
         )
         return (HTTPStatus.OK, res)
 

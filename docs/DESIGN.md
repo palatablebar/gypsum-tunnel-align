@@ -39,6 +39,7 @@ dryer_ckpt_store ──────┼──► tunnel_tier_reduce ──┬─�
 - 一阶偏移和：`sum_wet_dev_q += (wet_q - anchor_wet_q)`
 - 二阶偏移平方和：`sum_wet_sq_q += (wet_q - anchor_wet_q) ** 2`
 - 阀门梯度和：`sum_valve_grad_q += wet_dev_q - (temp_dev_q // 4)`
+- 蒸汽压力维度（锚点 `PRESSURE_ANCHOR_KPA = 420.0`）：`sum_pressure_dev_q += (pres_q - 420_000_000_000)` 与 `sum_pressure_sq_q += pressure_dev_q ** 2`，与湿份/排温同构，供核账逐层核验“温压”数值一致。
 
 整数加减严格满足交换律、结合律与精确可逆性：
 - 分片合并即逐字段整数相加；
@@ -69,6 +70,15 @@ dryer_ckpt_store ──────┼──► tunnel_tier_reduce ──┬─�
 ### 3.6 流式 O(N) 内存约束
 
 - `TunnelTierReducer` 仅按 `(zone_id, deck_level)` 维护固定大小的整数状态桶，不保存全量历史明细数组，处理 N 条采样时内存占用保持线性受控。
+
+### 3.7 逐层核账、自适应深验裁定与凭据留存（`board_batch_replay.ReconciliationAdjudicator`）
+
+浅核只比对活跃记录条数，会漏掉微单位级湿份偏差；逐批对原始样本全量深验又随班次批次数线性放大盘点耗时。核账因此采用“**精确整数全量 backbone + 风险自适应深验 + 内容寻址凭据**”三层结构：
+
+1. **全量逐层真实核验（不可抽样的 backbone）**：以 `deck_commits.deltas_json` 为账本真相，按提交顺序流式重放所有未撤回批次的定点 delta，经 `merge_two_accumulators` 交换/结合折叠进固定 `(zone, deck)` 桶；再与 `tier_checkpoints` 全行 11 个整数字段（计数、湿/温/压三锚点、六个一阶/二阶和、阀门梯度和）逐字段比对，并把双方物化为双精度均值/方差给出最大绝对差。任何 `field_diffs` 非空或差值超过 `1e-12` 即产出 `LayerReconcileFinding` 并裁定 `FAIL`——因此 `+7` 个微单位（均值约 `3.5e-9`）这类细微偏差也无法漏检。
+2. **自适应深度裁定**：每个活跃批按其 delta 的逐层均值偏移打风险级（湿份偏离目标锚点 ≥6 个百分点、排温越过规则上限 ≥2°C、压力偏离 420 kPa ≥25 kPa 为 `high`）。`adaptive` 模式下全部 `high` 批强制深验（重取该批 delta、物化矩并校验有限性/锚点/指纹），其余批按指纹 SHA-256 派生的确定性秩在 `deep_budget`（默认 12）内抽样深验，未抽中批走浅核（指纹 + 全量整数重放背书）；`deep` 全量深验、`shallow` 仅浅核。同账本同参数的深验集合逐位可复现，深/浅计数之和恒等于活跃批次数。
+3. **裁定凭据**：全部检查项（账本完整性、计数一致、整数逐层匹配、湿份/温压/阀门数值一致、锚点兼容、自适应覆盖、凭据封存）与层级差异、逐批裁定组成 `facts`，以 SHA-256 生成 `evidence_hash` 与 `RCP-<hash[:24]>` 回执；回执经 `reconcile_evidence` 表 `INSERT OR IGNORE` 内容寻址持久化（相同事实保留首份凭据与时间戳），重启后可经 `GET /api/v1/dryer/evidence` 读取并用 `verify_evidence_receipt` 重算验真。`FAIL` 裁定同样落凭据，形成“系统裁定并留下凭据”的审计闭环。
+4. **并发与重启**：`GypsumTunnelOrchestrator` 以 `RLock` 包裹提交/撤回/换版/状态/核账多步序列，存储层另有 `RLock + BEGIN IMMEDIATE`；撤回基于账本内保存的精确 delta 做整数减法且重复撤回幂等。文件 WAL 库重开后，账本重放与检查点比对不依赖任何内存态，`verdict`、版本摘要、快照摘要与凭据 ID 逐位复现。核账主路径为 O(账本 delta 行) 线性扫描、固定 48 个温区-板层桶（域内 `ZONE-A..D × deck 1..12`），深验批次数受预算与风险集合约束，长班次耗时与内存不超线性攀升（240 批实测核账约 0.4 s、tracemalloc 峰值约 3.6 MiB）。
 
 ## 4. 二期演进预留钩子（Phase-2 Hooks）
 

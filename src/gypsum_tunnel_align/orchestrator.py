@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any, Sequence
 
-from gypsum_tunnel_align.board_batch_replay.api import verify_five_mode_parity
+from gypsum_tunnel_align.board_batch_replay.api import (
+    ReconciliationAdjudicator,
+    verify_five_mode_parity,
+)
 from gypsum_tunnel_align.calcine_drift_guard.api import CalcineDriftGuard
 from gypsum_tunnel_align.core_wetness_align.api import CoreWetnessAligner
 from gypsum_tunnel_align.deck_board_ingest.api import DeckBoardIngestor, make_synthetic_deck_samples
 from gypsum_tunnel_align.deck_board_ingest.types import BoardMoistureSample, IngestPolicy
 from gypsum_tunnel_align.dryer_ckpt_store.api import DryerCheckpointStore
-from gypsum_tunnel_align.dryer_ckpt_store.types import DryerRuleVersion
+from gypsum_tunnel_align.dryer_ckpt_store.types import (
+    DryerRuleVersion,
+    RuleVersionInactiveError,
+    RuleVersionNotFoundError,
+)
 from gypsum_tunnel_align.steam_valve_step.api import SteamValveController
 from gypsum_tunnel_align.tunnel_tier_reduce.api import (
     accumulator_from_checkpoint,
@@ -30,6 +38,10 @@ class GypsumTunnelOrchestrator:
         self._aligner = CoreWetnessAligner()
         self._drift_guard = CalcineDriftGuard()
         self._valve_controller = SteamValveController(self._store.get_active_rule())
+        self._adjudicator = ReconciliationAdjudicator()
+        # Serializes multi-step orchestrator operations so concurrent retract/reconcile/submit
+        # sequences interleave only at the atomic SQLite transaction boundaries.
+        self._op_lock = threading.RLock()
         self._last_watermark_ts: int | None = None
         self._last_quarantined_count: int = 0
 
@@ -46,122 +58,168 @@ class GypsumTunnelOrchestrator:
         return merge_tier_maps([acc_map], rule_version)
 
     def _rule_by_version(self, rule_version: str | None) -> tuple[DryerRuleVersion, DryerRuleVersion]:
+        """Resolve a query target strictly: unknown versions raise instead of silently returning active."""
         active = self._store.get_active_rule()
         if self._valve_controller.rule.rule_version != active.rule_version:
             self._valve_controller.switch_rule(active)
         if rule_version is None or rule_version == active.rule_version:
             return (active, active)
-        target = next((r for r in self._store.list_rule_versions() if r.rule_version == rule_version), active)
+        target = self._store.get_rule(rule_version)
         return (active, target)
+
+    def _resolve_write_rule(self, rule_version: str | None) -> DryerRuleVersion:
+        """Resolve the rule a write targets; writes may only land on the current active version."""
+        active = self._store.get_active_rule()
+        if rule_version is None or rule_version == active.rule_version:
+            return active
+        target = self._store.get_rule(rule_version)  # raises RuleVersionNotFoundError for unknown
+        raise RuleVersionInactiveError(
+            f"Rejecting write to non-active rule_version={rule_version!r}; "
+            f"current active version is {active.rule_version!r}. "
+            f"Switch the active version via POST /api/v1/dryer/rollback first."
+        )
 
     def submit_deck_batch(
         self, batch_key: str, samples: Sequence[BoardMoistureSample],
         watermark_ts: int | None = None, expected_lock_epoch: int | None = None, apply_valve_step: bool = True,
+        rule_version: str | None = None,
     ) -> dict[str, Any]:
         """Ingest, align, reduce, persist, step steam valves, and evaluate calcination drift."""
-        active_rule, _ = self._rule_by_version(None)
-        ingest_report = self._ingestor.ingest(samples, policy=IngestPolicy(watermark_ts=watermark_ts))
-        self._last_watermark_ts = watermark_ts
-        self._last_quarantined_count = len(ingest_report.quarantined_future_ids)
+        with self._op_lock:
+            active_rule = self._resolve_write_rule(rule_version)
+            ingest_report = self._ingestor.ingest(samples, policy=IngestPolicy(watermark_ts=watermark_ts))
+            self._last_watermark_ts = watermark_ts
+            self._last_quarantined_count = len(ingest_report.quarantined_future_ids)
 
-        align_result = self._aligner.align(ingest_report.records, active_rule)
-        batch_snap = reduce_records_to_tiers(ingest_report.records, active_rule)
-        deltas = [accumulator_to_delta(acc) for _, acc in sorted(batch_snap.accumulators.items())]
-        commit = self._store.commit_tier_deltas(
-            batch_key, active_rule.rule_version, deltas, ingest_report.digest, expected_lock_epoch
-        )
+            align_result = self._aligner.align(ingest_report.records, active_rule)
+            batch_snap = reduce_records_to_tiers(ingest_report.records, active_rule)
+            deltas = [accumulator_to_delta(acc) for _, acc in sorted(batch_snap.accumulators.items())]
+            commit = self._store.commit_tier_deltas(
+                batch_key, active_rule.rule_version, deltas, ingest_report.digest, expected_lock_epoch
+            )
 
-        valve_step_dict: dict[str, Any] | None = None
-        if not commit.idempotent_replay:
-            self._valve_controller.accumulate_snapshot(batch_snap)
-            if apply_valve_step:
-                valve_step_dict = self._valve_controller.apply_step().to_dict()
+            valve_step_dict: dict[str, Any] | None = None
+            if not commit.idempotent_replay:
+                self._valve_controller.accumulate_snapshot(batch_snap)
+                if apply_valve_step:
+                    valve_step_dict = self._valve_controller.apply_step().to_dict()
 
-        full_snap = self._hydrate_snapshot(active_rule.rule_version)
-        drift_report = self._drift_guard.evaluate(full_snap, active_rule)
-        return {
-            "active_rule_version": active_rule.rule_version,
-            "lock_epoch": commit.lock_epoch,
-            "commit": commit.to_dict(),
-            "ingest": ingest_report.to_dict(),
-            "alignment": {
-                "rule_version": align_result.rule_version,
-                "zero_variance_zones": list(align_result.zero_variance_zones),
-                "empty_zones": list(align_result.empty_zones),
-            },
-            "tiers": full_snap.to_dict(),
-            "valve_step": valve_step_dict,
-            "valve_state": self._valve_controller.current_state().to_dict(),
-            "calcine_drift": drift_report.to_dict(),
-            "checkpoint_digest": commit.checkpoint_digest,
-        }
+            full_snap = self._hydrate_snapshot(active_rule.rule_version)
+            drift_report = self._drift_guard.evaluate(full_snap, active_rule)
+            return {
+                "active_rule_version": active_rule.rule_version,
+                "submitted_rule_version": active_rule.rule_version,
+                "lock_epoch": commit.lock_epoch,
+                "commit": commit.to_dict(),
+                "ingest": ingest_report.to_dict(),
+                "alignment": {
+                    "rule_version": align_result.rule_version,
+                    "zero_variance_zones": list(align_result.zero_variance_zones),
+                    "empty_zones": list(align_result.empty_zones),
+                },
+                "tiers": full_snap.to_dict(),
+                "valve_step": valve_step_dict,
+                "valve_state": self._valve_controller.current_state().to_dict(),
+                "calcine_drift": drift_report.to_dict(),
+                "checkpoint_digest": commit.checkpoint_digest,
+            }
 
     def retract_deck_batch(self, batch_key: str, rule_version: str | None = None) -> dict[str, Any]:
         """Retract a previously committed late-arriving batch with exact integer subtraction."""
-        _, target_rule = self._rule_by_version(rule_version)
-        outcome = self._store.retract_commit(batch_key, target_rule.rule_version)
-        full_snap = self._hydrate_snapshot(target_rule.rule_version)
-        drift_report = self._drift_guard.evaluate(full_snap, target_rule)
-        return {
-            "retract": outcome.to_dict(),
-            "tiers": full_snap.to_dict(),
-            "calcine_drift": drift_report.to_dict(),
-            "checkpoint_digest": outcome.checkpoint_digest,
-        }
+        with self._op_lock:
+            _, target_rule = self._rule_by_version(rule_version)
+            outcome = self._store.retract_commit(batch_key, target_rule.rule_version)
+            full_snap = self._hydrate_snapshot(target_rule.rule_version)
+            drift_report = self._drift_guard.evaluate(full_snap, target_rule)
+            return {
+                "retract": outcome.to_dict(),
+                "tiers": full_snap.to_dict(),
+                "calcine_drift": drift_report.to_dict(),
+                "checkpoint_digest": outcome.checkpoint_digest,
+            }
 
     def rollback_rule_version(self, target_version: str, expected_lock_epoch: int | None = None) -> dict[str, Any]:
         """Switch or roll back active dryer rule version and isolate stale accumulators."""
-        new_rule = self._store.switch_active_rule(target_version, expected_lock_epoch)
-        valve_state = self._valve_controller.switch_rule(new_rule)
-        full_snap = self._hydrate_snapshot(new_rule.rule_version)
-        drift_report = self._drift_guard.evaluate(full_snap, new_rule)
-        return {
-            "active_rule": new_rule.to_dict(),
-            "valve_state": valve_state.to_dict(),
-            "tiers": full_snap.to_dict(),
-            "calcine_drift": drift_report.to_dict(),
-            "checkpoint_digest": self._store.version_digest(new_rule.rule_version),
-        }
+        with self._op_lock:
+            new_rule = self._store.switch_active_rule(target_version, expected_lock_epoch)
+            valve_state = self._valve_controller.switch_rule(new_rule)
+            full_snap = self._hydrate_snapshot(new_rule.rule_version)
+            drift_report = self._drift_guard.evaluate(full_snap, new_rule)
+            return {
+                "active_rule": new_rule.to_dict(),
+                "valve_state": valve_state.to_dict(),
+                "tiers": full_snap.to_dict(),
+                "calcine_drift": drift_report.to_dict(),
+                "checkpoint_digest": self._store.version_digest(new_rule.rule_version),
+            }
 
     def get_state(self, rule_version: str | None = None) -> dict[str, Any]:
         """Query current active rule, tier checkpoints, valve openings, and calcine risk."""
-        active_rule, target_rule = self._rule_by_version(rule_version)
-        snap = self._hydrate_snapshot(target_rule.rule_version)
-        drift = self._drift_guard.evaluate(snap, target_rule)
-        commits = self._store.list_commits(target_rule.rule_version)
-        return {
-            "active_rule_version": active_rule.rule_version,
-            "queried_rule_version": target_rule.rule_version,
-            "rule": target_rule.to_dict(),
-            "available_rules": [r.rule_version for r in self._store.list_rule_versions()],
-            "commit_count": len(commits),
-            "active_commit_count": sum(1 for c in commits if not c["retracted"]),
-            "checkpoint_digest": self._store.version_digest(target_rule.rule_version),
-            "last_watermark_ts": self._last_watermark_ts,
-            "last_quarantined_count": self._last_quarantined_count,
-            "tiers": snap.to_dict(),
-            "valve_state": self._valve_controller.current_state().to_dict(),
-            "calcine_drift": drift.to_dict(),
-        }
+        with self._op_lock:
+            active_rule, target_rule = self._rule_by_version(rule_version)
+            snap = self._hydrate_snapshot(target_rule.rule_version)
+            drift = self._drift_guard.evaluate(snap, target_rule)
+            commits = self._store.list_commits(target_rule.rule_version)
+            return {
+                "active_rule_version": active_rule.rule_version,
+                "queried_rule_version": target_rule.rule_version,
+                "rule": target_rule.to_dict(),
+                "available_rules": [r.rule_version for r in self._store.list_rule_versions()],
+                "commit_count": len(commits),
+                "active_commit_count": sum(1 for c in commits if not c["retracted"]),
+                "checkpoint_digest": self._store.version_digest(target_rule.rule_version),
+                "last_watermark_ts": self._last_watermark_ts,
+                "last_quarantined_count": self._last_quarantined_count,
+                "tiers": snap.to_dict(),
+                "valve_state": self._valve_controller.current_state().to_dict(),
+                "calcine_drift": drift.to_dict(),
+            }
 
-    def reconcile(self, rule_version: str | None = None) -> dict[str, Any]:
-        """Reconcile persisted commits against materialized tier checkpoints and parity check."""
-        _, target_rule = self._rule_by_version(rule_version)
-        commits = self._store.list_commits(target_rule.rule_version)
-        expected_active = sum(int(c["record_count"]) for c in commits if not bool(c["retracted"]))
-        snap = self._hydrate_snapshot(target_rule.rule_version)
-        probe = make_synthetic_deck_samples(count=24, seed=9909, include_faults=True)
-        parity = verify_five_mode_parity(probe, target_rule, 4, 9909, 1_700_000_000 + 24 * 5)
-        return {
-            "rule_version": target_rule.rule_version,
-            "counts_reconciled": snap.total_active_count == expected_active,
-            "expected_active_records": expected_active,
-            "checkpoint_active_records": snap.total_active_count,
-            "checkpoint_digest": self._store.version_digest(target_rule.rule_version),
-            "snapshot_digest": snap.digest,
-            "commit_ledger": commits,
-            "parity_probe": parity.to_dict(),
-        }
+    def reconcile(
+        self, rule_version: str | None = None, mode: str = "adaptive", deep_budget: int | None = None
+    ) -> dict[str, Any]:
+        """Layer-wise reconcile the persisted ledger against checkpoints and issue a sealed verdict.
+
+        The response keeps the historical count/parity keys and adds ``audit`` (adaptive adjudication
+        report with per-layer findings, per-batch rulings and a persisted evidence receipt).
+        """
+        with self._op_lock:
+            _, target_rule = self._rule_by_version(rule_version)
+            commits = self._store.list_commits(target_rule.rule_version)
+            expected_active = sum(int(c["record_count"]) for c in commits if not bool(c["retracted"]))
+            snap = self._hydrate_snapshot(target_rule.rule_version)
+            probe = make_synthetic_deck_samples(count=24, seed=9909, include_faults=True)
+            parity = verify_five_mode_parity(probe, target_rule, 4, 9909, 1_700_000_000 + 24 * 5)
+            report = self._adjudicator.adjudicate(
+                self._store, target_rule, mode=mode, deep_budget=deep_budget
+            )
+            audit = report.to_dict()
+            counts_reconciled = snap.total_active_count == expected_active
+            return {
+                "rule_version": target_rule.rule_version,
+                "counts_reconciled": counts_reconciled,
+                "values_reconciled": report.values_reconciled,
+                "passed": report.passed,
+                "reconciled": counts_reconciled and report.passed,
+                "verdict": report.verdict,
+                "expected_active_records": expected_active,
+                "checkpoint_active_records": snap.total_active_count,
+                "checkpoint_digest": self._store.version_digest(target_rule.rule_version),
+                "snapshot_digest": snap.digest,
+                "commit_ledger": commits,
+                "parity_probe": parity.to_dict(),
+                "audit": audit,
+                "evidence": audit["evidence"],
+            }
+
+    def list_reconcile_evidence(self, rule_version: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        """Return persisted adjudication credentials (restart-safe audit trail)."""
+        with self._op_lock:
+            return [record.to_dict() for record in self._store.list_reconcile_evidence(rule_version, limit)]
+
+    def get_reconcile_evidence(self, receipt_id: str) -> dict[str, Any]:
+        with self._op_lock:
+            return self._store.get_reconcile_evidence(receipt_id).to_dict()
 
     def run_demo(self, seed: int = 9909) -> dict[str, Any]:
         """Execute a realistic end-to-end fiber-gypsum drying tunnel demonstration."""

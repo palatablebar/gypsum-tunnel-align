@@ -40,7 +40,7 @@ PYTHONPATH=src python3 -m gypsum_tunnel_align.cli serve --host 127.0.0.1 --port 
 | `tunnel_tier_reduce` | 基于 `10**9` 整数定点微单位的多层烘道区段分片归约、五态精确等价与迟到板批精确撤回 | `deck_board_ingest`, `dryer_ckpt_store` |
 | `steam_valve_step` | 蒸汽调节阀开度微批梯度定点累积、全局 L2 范数限幅、衰减调度与换版隔离 | `tunnel_tier_reduce`, `dryer_ckpt_store` |
 | `calcine_drift_guard` | 板面过烧煅烧漂移监测、极端得分防上下溢移位归一权重与离群过烧温区隔离 | `tunnel_tier_reduce`, `dryer_ckpt_store` |
-| `board_batch_replay` | 逐条/微批/合批/乱序/分片五态等价对拍验证、故障回放及 `tracemalloc` O(N) 性能基准 | 上述全部 6 个子包 |
+| `board_batch_replay` | 逐条/微批/合批/乱序/分片五态等价对拍验证、故障回放、`tracemalloc` O(N) 性能基准，以及逐层整数核账、风险自适应深验裁定与 SHA-256 凭据留存 | 上述全部 6 个子包 |
 
 顶层 `orchestrator.py` 负责串联上述 7 个领域子包并将当前生效的 `DryerRuleVersion` 传播至 `core_wetness_align`、`tunnel_tier_reduce`、`steam_valve_step` 与 `calcine_drift_guard`；`http_api.py` 与 `cli.py` 分别提供 HTTP 接入和命令行入口。
 
@@ -50,10 +50,17 @@ PYTHONPATH=src python3 -m gypsum_tunnel_align.cli serve --host 127.0.0.1 --port 
 
 - `GET /healthz`：健康检查，返回服务状态、当前生效规则版本与乐观锁纪元。
 - `GET /routes`：列出全部可用路由与方法说明。
-- `POST /api/v1/dryer/decks`：提交多层烘道湿份采样批次（支持 `batch_key` 幂等提交、`watermark_ts` 水位截断、`expected_lock_epoch` 乐观锁校验，或通过 `action="retract"` 撤回指定已提交批次）。
-- `GET /api/v1/dryer/state`：查询当前或指定 `rule_version` 的区段检查点汇总、调节阀累积状态与过烧隔离评估结果。
-- `GET /api/v1/dryer/reconcile`：核对持久化提交账本与区段检查点的活跃记录数一致性，并附带当前规则版本下的五态对拍探针结果。
-- `POST /api/v1/dryer/rollback`：在乐观锁保护下切换或回滚生效的烘道规则版本，隔离旧版本残余累积器。
+- `POST /api/v1/dryer/decks`：提交多层烘道湿份采样批次（支持 `batch_key` 幂等提交、`watermark_ts` 水位截断、`expected_lock_epoch` 乐观锁校验，或通过 `action="retract"` 撤回指定已提交批次）。提交体可选 `rule_version`：仅允许写入当前活跃版次；未知版次返回 `404 rule_not_found`，已注册的非活跃版次返回 `409 code=rule_version_inactive`。同一 `(batch_key, rule_version)` 携带不同负载或定点 delta 的异常重传返回 `409 code=abnormal_retransmission`，相同负载重放保持幂等。
+- `GET /api/v1/dryer/state`：查询当前或指定 `rule_version` 的区段检查点汇总、调节阀累积状态与过烧隔离评估；查询未知版次返回 `404`，不再回退返回现网活跃态。
+- `GET /api/v1/dryer/reconcile`：逐层重放未撤回批次的精确整数 delta，与持久化检查点逐字段核验湿份、排温、蒸汽压力与阀门梯度数值一致（可捕获微单位级偏差），并返回 `counts_reconciled`、`values_reconciled`、`verdict`（`PASS`/`FAIL`）、`audit`（逐层层级差异、逐批风险与深/浅裁定、检查项）与 `evidence`（内容寻址 SHA-256 凭据）。支持 `mode=adaptive|deep|shallow` 与 `deep_budget`：adaptive 强制深验高风险批并按确定性预算抽样，兼顾严密与盘点速度；`FAIL` 仍以 `200` 返回并落凭据。
+- `GET /api/v1/dryer/evidence`：列出已持久化的核账裁定凭据，或用 `?receipt_id=...` 取回单条（重启后仍可验真）。
+- `POST /api/v1/dryer/rollback`：在乐观锁保护下切换或回滚生效的烘道规则版本，隔离旧版本残余累积器；未知目标版次返回 `404`。
+
+命令行同样提供核账入口（别名 `audit`）：
+
+```bash
+PYTHONPATH=src python3 -m gypsum_tunnel_align.cli reconcile --db /path/to/dryer.db --mode adaptive
+```
 
 ## 二期演进预留与设计文档
 

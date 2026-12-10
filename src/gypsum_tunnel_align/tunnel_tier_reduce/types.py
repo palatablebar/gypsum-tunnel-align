@@ -25,6 +25,9 @@ class TierAccumulator:
     sum_temp_dev_q: int
     sum_temp_sq_q: int
     sum_valve_grad_q: int
+    anchor_pressure_q: int = 420_000_000_000
+    sum_pressure_dev_q: int = 0
+    sum_pressure_sq_q: int = 0
 
     def tier_key(self) -> tuple[str, int]:
         return (self.zone_id, self.deck_level)
@@ -47,8 +50,11 @@ class TierSummary:
     exhaust_temp_mean: float
     exhaust_temp_variance: float
     exhaust_temp_std: float
-    mean_valve_gradient: float
-    empty_guarded: bool
+    pressure_mean_kpa: float = 0.0
+    pressure_variance: float = 0.0
+    pressure_std: float = 0.0
+    mean_valve_gradient: float = 0.0
+    empty_guarded: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

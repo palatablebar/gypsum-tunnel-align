@@ -38,6 +38,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fault_p.add_argument("--seed", type=int, default=9909, help="Deterministic RNG seed")
 
+    reconcile_p = sub.add_parser(
+        "reconcile",
+        aliases=["audit"],
+        help="Layer-wise ledger/checkpoint reconciliation with adaptive verdict and evidence receipt",
+    )
+    reconcile_p.add_argument("--rule-version", type=str, default=None, help="Rule version to audit")
+    reconcile_p.add_argument(
+        "--mode", type=str, default="adaptive", choices=["adaptive", "deep", "shallow"],
+        help="Verification depth strategy (risk-adaptive by default)",
+    )
+    reconcile_p.add_argument("--deep-budget", type=int, default=None, help="Max budgeted deep batches in adaptive mode")
+    reconcile_p.add_argument("--db", type=str, default=":memory:", help="SQLite checkpoint path")
+
     serve_p = sub.add_parser("serve", help="Start pure-stdlib HTTP alignment API server")
     serve_p.add_argument("--host", type=str, default="0.0.0.0", help="Bind host")
     serve_p.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -70,6 +83,16 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, dict[str, object] |
     if args.command in ("fault-replay", "fuzz"):
         rep = run_fault_replay(seed=args.seed)
         return (0 if rep.all_passed else 1, rep.to_dict())
+
+    if args.command in ("reconcile", "audit"):
+        orch = GypsumTunnelOrchestrator(db_path=args.db)
+        try:
+            payload = orch.reconcile(
+                rule_version=args.rule_version, mode=args.mode, deep_budget=args.deep_budget
+            )
+            return (0 if payload["verdict"] == "PASS" else 2, payload)
+        finally:
+            orch.close()
 
     if args.command == "serve":
         orch = GypsumTunnelOrchestrator(db_path=args.db)
